@@ -355,4 +355,53 @@ nothing in E1 and no evaluation window is read for it.
 
 ## Deviations (append only)
 
-(empty)
+**D1. Rule 3 is not met (written 2026-12-07 07:31 EST, output of `date`; the validation chain of run `kdd_dev` ended on
+2026-12-02 at 02:09 EST; no evaluation run of E1 exists).**
+
+Result. Exact start, heading unknown, lineage read-out, the 610 validation windows of 43 drivers
+(`reports/kdd/tables/start_prior_val_selection.csv`): route recovered 71.6 % with the vectorised advance and 70.2 %
+with the per-edge advance of benchmark v1.1. Paired difference, vectorised minus per-edge: +1.48 points
+[+0.50, +3.31]; 41 windows change, 25 gained and 16 lost; on balance 8 drivers gain and 1 loses. Noise floor (A5),
+seed 1 minus seed 0 of the same filter: +0.33 points [-1.59, +2.00] at the exact start (32 windows change, 17 gained,
+15 lost) and -0.16 points [-3.13, +1.50] at R = 1 km and 10 m (49 change, 24 gained, 25 lost). The absolute
+difference is 1 point or more, so the experiment stopped at this rule.
+
+The three sources of A2:
+1. An error in the vectorised code: not supported. Its successor frequencies match the analytic proposal for one node
+   crossing and for two crossings from 24 start edges at once (20,000 particles per edge, within five standard
+   errors), for both signal sources, on the full graph and on a masked view (`tests/test_start_prior.py`). The one
+   documented difference to the per-edge loop is the re-processing, which has its own test.
+2. The random stream alone: not supported. The two advances draw different random numbers, and they change about as
+   many windows as a change of seed does (41 against 32 and 49). But here the changes are one-sided, and the
+   driver-clustered interval excludes zero, while both seed-to-seed intervals include it.
+3. The re-processing in the per-edge loop: consistent with the data. The A11 rows (exact start, heading known, online
+   read-out: the configuration of the main-board filter row) differ in the same direction: route recovered 74.9 %
+   against 73.8 %, +1.15 points [-0.41, +3.12], 17 windows change, 12 gained and 5 lost.
+
+The per-window counts above were computed from the predictions of run `kdd_dev` with the functions of
+`scripts/kdd_start_tables.py` (the route rule of the scorer); the A11 ADE comparison of the scorer is still to come.
+
+Explanation: the difference rests on source 3, the re-processing in the per-edge loop, with random-stream churn of the
+size of the noise floor on top.
+
+Check added before it runs (validation only; it selects nothing): the vectorised advance with filter seed 1 on the
+same windows (stem `map_pf_steer_lineage_s1_vec__G3`). The explanation counts as confirmed if vectorised minus
+per-edge at seed 1 is positive as well, and if the mean of the two same-seed differences is at least 1 point and larger
+in absolute value than both seed-to-seed differences (per-edge and vectorised). Otherwise the source is reported as
+undecided between 2 and 3.
+
+Decision: E1 continues with the vectorised advance whatever the check shows. Source 1 is excluded by the tests, and
+the eight primary comparisons are taken against the exact start decoded with the same advance (A9), so the
+difference between the two advances does not enter them. The secondary differences against the unchanged v1.1 rows
+(columns `d_*`) contain the effect of the prior and the effect of the advance together, and are described that way.
+Whether the filter rows of the benchmark are rerun is the owner's decision on the benchmark version, informed by A11.
+
+**N1. Two readings fixed before the second validation chain (written 2026-12-07 09:18 EST, output of `date`; no prediction of
+stem `map_pf_steer_lineage_s1_vec__G3` or `map_pf_steer_lineage_r5000_pilot_sp5_shrink__G3` exists). A clarification,
+not a deviation: no rule, limit or value changes.**
+- The two seed-to-seed differences of the D1 check are those at the exact start with the heading unknown and the
+  lineage read-out: per-edge seed 1 minus per-edge seed 0, and vectorised seed 1 minus vectorised seed 0, on the same
+  windows. The R = 1 km floor of A5 is not one of them.
+- The memory limit of rule 4, 3.5 GB per process, is read as 3.5e9 bytes, the stricter of the two readings: at most
+  3,417,968.75 kB of 1024 bytes in the "Maximum resident set size" line of the GNU time record. The peak is the largest
+  such value over the records of the pilot row at the chosen spacing and shrink setting.
