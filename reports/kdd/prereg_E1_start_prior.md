@@ -351,7 +351,45 @@ nothing in E1 and no evaluation window is read for it.
 
 ## Validation results and frozen values
 
-(empty: to be filled after the validation runs and before the first evaluation run)
+Written 2026-12-07 12:47 EST (output of `date`), after the freeze and before any evaluation run of E1: run id
+`kdd_start` does not exist (no prediction directory). Validation fold only: the 610 windows of
+`manifests/icde_agent_val.csv` (43 drivers), run id `kdd_dev`. First chain `scripts/run_kdd_start_val.sh` (ended
+2026-12-02 02:09 EST), second chain `scripts/run_kdd_start_val2.sh` (2026-12-07 11:16 to 11:45 EST, every step rc 0,
+log `logs/kdd_start_val2.log`). Table `reports/kdd/tables/start_prior_val_selection.csv` (21 rows; the 17 rows of the
+first chain are numerically identical to the archived copy
+`reports/kdd/archive/start_prior_val_selection_chain1_20261202.csv`). Route recovered; paired differences with
+driver-clustered 95 % intervals. One driver holds 234 of the 610 windows, which widens these intervals.
+
+- Rule 1 (spacing): 5 m, saturation NOT shown. 20 m minus 10 m: -2.62 points [-4.91, +0.00]; 10 m minus 5 m:
+  -2.30 points [-4.14, -0.70]. As rule 1 requires, the paper states that saturation of the spacing was not shown.
+- Rule 2 with A3 (shrink): on. On minus off at R = 1 km and 10 m: +0.66 points [-1.88, +2.24]; at R = 5 km on the
+  120 pilot windows: +0.00 points [-3.09, +2.94].
+- Rule 3 (vectorised advance): not met, +1.48 points [+0.50, +3.31]; deviation D1.
+- Check of D1 (second chain): confirmed by the registered rule, which uses point estimates. Vectorised minus
+  per-edge at seed 1: +1.80 points [-1.47, +3.60] (45 windows change, 28 gained, 17 lost); mean of the two same-seed
+  differences +1.64 points. Seed-to-seed differences: per-edge +0.33 points [-1.59, +2.00] (17 gained, 15 lost);
+  vectorised +0.66 points [-3.27, +2.36] (18 gained, 14 lost). The interval at seed 1 includes zero. The four counts
+  were recomputed by the lead from the scorer's per-window route outcomes
+  (`<bench>/scores/kdd_dev/F-M-Hm/*.episodes.parquet`) and agree exactly. D1's explanation (source 3 of A2,
+  re-processing in the per-edge loop, with random-stream churn of the size of the noise floor on top) stands.
+- Rule 4 (cost pilot, R = 5 km, 5 m spacing, shrink on, the 120 pilot windows; row `r5000_pilot_sp5_shrink`): met.
+  Median 2.8 s per window (90th percentile 11.2 s, largest 23.5 s; limit 60 s). Peak resident set 1,833,800 kB
+  (1.88e9 bytes; limit 3.5e9 bytes = 3,417,968.75 kB), one GNU time record in `logs/kdd_dev_pilot_sp5_shrink.time`. No
+  window was capped (median initial particle count 197,192.5 against n_max 400,000). No fallback is used.
+- A11 (validation only; not an outcome of E1; it informs the owner's decision on the benchmark version), table
+  `reports/kdd/tables/pf_advance_val.csv`. Heading known, online read-out (the configuration of the main-board filter
+  row), vectorised minus per-edge: route recovered +1.1 points [-0.4, +3.1] (17 windows change, 12 gained, 5 lost:
+  no clear evidence of a difference); median ADE 35.6 m per-edge and 33.6 m vectorised; median of the per-window
+  paired ADE differences -0.15 m [-0.31, -0.08]; the vectorised advance is closer on 59.8 % of the windows.
+
+Frozen values: `reports/kdd/start_prior_frozen.json`, written 2026-12-07 12:46:20 EST by
+`scripts/kdd_start_tables.py --val --run kdd_dev --pilot-time-log logs/kdd_dev_pilot_sp5_shrink.time --write-frozen
+--rule3-deviation D1` (sha256 897d97aa0f68f1147b0c4680b8bc2b80c3de3335abf6c83d8bad0b64caceb2f4): spacing 5 m (ppm 0.2),
+saturated false, shrink on, vectorised advance for every disc row, n_max 400,000 at every radius, D1 check confirmed.
+The file carries no radius list, so `scripts/run_kdd_start.sh` uses the registered radii of section 2 (250 m, 1 km,
+2.5 km and 5 km for both cohorts; the speed-only filter at 250 m and 1 km and the beam at 250 m, as in its header).
+Everything else stays as registered in sections 1 to 17. The evaluation chain runs with a memory gate of 8 GB
+(the owner's choice on 2026-12-07) and 2 workers.
 
 ## Deviations (append only)
 
