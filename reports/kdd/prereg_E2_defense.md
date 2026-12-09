@@ -298,7 +298,38 @@ downstream task here, and they are not combined into one score.
 
 ## 11. Validation results and frozen values
 
-(empty; to be filled before the evaluation run)
+Written 2026-12-09 12:22 EST (output of `date`), after the freeze and before any evaluation run of E2: run id
+`kdd_defense` does not exist (no prediction directory). Validation chain `scripts/run_kdd_defense_val.sh`, run id
+`kdd_defense_val`, 2026-12-08 10:37 to 2026-12-09 08:44 EST, 64 passes, every step rc 0 (log
+`logs/kdd_defense_val.log`; memory gate 8 GB, 3 workers). Validation list `manifests/kdd_val_tune.csv`: 610 windows
+of 43 drivers, all expected. Table `reports/kdd/tables/defense_val_selection.csv` (507 rows, sha256
+dafa63dddb668e2b7e2251da4c5db60cebbec063a8cd0b0965b4358f97c07ac3). Route recovered in points with driver-clustered 95 % intervals; the lead recomputed nine of the
+shares below from the scorer's per-window outcomes (`<bench>/scores/kdd_defense_val/*/*.episodes.parquet`): identical.
+
+- Clean signals: fixed filter 79.18 [75.59, 85.60], fixed beam 81.31 [76.79, 87.44], speed-only beam 22.30
+  [18.35, 30.94]; the adapted speed-only beam equals the fixed one on the clean signals.
+- Break criterion (section 3): NOT met at any of the 26 levels on the validation list. The best steering attacker
+  minus the clean speed-only beam is above zero with an interval above zero at every level; the smallest margins are
+  the reserve levels s002hz (+20.66 [+14.94, +28.71]) and pq20 (+21.48 [+15.37, +30.79]) and the registered level
+  s005hz (+28.85 [+20.89, +34.27]).
+- Reserve rule (section 2): the strongest registered level of each operation (sn20, pq10, s005hz) does not meet the
+  break criterion, so all three reserve levels (sn50, pq20, s002hz) are added to the evaluation grid.
+- Adapted beam minus fixed beam (the variant chosen on validation for the level): interval above zero on ss10 (+12.62
+  [+8.66, +15.89]), s01hz (+6.72), s005hz (+4.75), v02hz (+7.05), v01hz (+10.66), pq1 (+1.64), v1hz (+1.48), pq10
+  (+1.80), and the reserve levels sn50 (+36.89 [+27.86, +54.10]), pq20 (+4.43) and s002hz (+4.43); no clear evidence
+  of a difference on the other levels; on sq2, sq5, sq10, s1hz, s02hz, sn2, sn5, sd05, sq45 and sq90 the selection key
+  picked the fixed beam's own parameters (difference exactly zero).
+- Attacker shown per level (section 5): the fixed beam on sq2, sq5, sq10, s1hz, s02hz, sn2, sn5, sd05 and sq90; the
+  fixed filter on sq45; the adapted beam on sq20, pq1, pq2, pq5, v1hz, ss10, s01hz, s005hz, sn20, pq10, v02hz,
+  v01hz, j1, sn50, pq20 and s002hz (the variant of each is in the frozen file).
+
+Frozen values: `reports/kdd/defense_frozen.json`, written 2026-12-09 12:22:02 EST by
+`scripts/kdd_defense_tables.py --val --run kdd_defense_val --tune-list manifests/kdd_val_tune.csv --write-frozen`
+(sha256 e7f00741e7feb26ba89ea12f62530630f9d55861888032714d083e0b13208bf7; it records the sha256 of the selection
+table, the tuning list and the direction table): the 26 evaluation levels (the 23 registered levels and the three
+promoted reserve levels), the attacker shown and the adapted variant of each. Nothing else changes. The evaluation
+chain runs as `FILTER_CHECK="sq20 pq5" GATE_MB=8000 WORKERS=3 scripts/run_kdd_defense.sh` (15.2, section 16), and the
+utility table is computed with `scripts/kdd_utility.py --evaluation --promoted-reserve sn50 pq20 s002hz`.
 
 ## 12. Deviations (append only)
 
@@ -465,3 +496,12 @@ written.
 15.5 Resumed passes. The runner marks a pass as finished only when it writes predictions, so a pass that was resumed
 after an interruption and whose remaining windows all fail keeps the mark of a partial pass, and the tables report it
 as incomplete. If that happens, the pass is run again from the start with the same flags, and the work log records it.
+
+## 16. Decision of the data owner on the benchmark filter rows (written 2026-12-07 13:16 EST, output of `date`; no run of E2 exists)
+
+The data owner decided on 2026-12-07, after the A11 measurement of the start-prior registration (validation fold only:
+in the configuration of the main-board filter row, the vectorised advance minus the per-edge advance is +1.1 points of
+route recovery [-0.4, +3.1], no clear evidence of a difference), to keep the benchmark v1.1 filter rows with the
+per-edge advance and to describe that behaviour in the paper. The contingency of 15.2 therefore does not apply: the
+fixed filter of this experiment stays the benchmark v1.1 filter (per-edge advance), and `FILTER_CHECK="sq20 pq5"`
+compares the rerun with the published rows as written.
