@@ -45,6 +45,10 @@ INCLUDE = ["src/cantraj", "scripts", "configs", "specs", "tests", "pytest.ini", 
            "reports/icde/agent_ceiling.md", "reports/icde/agent_max_results.md", "reports/icde/tables/agent_max_w05.csv",
            "reports/icde/tables/agent_max_pairs_w05.csv", "reports/icde/tables/agent_max_status_w05.csv", "reports/icde/tables/agent_selector_max_val.csv",
            "reports/icde/tables/agent_max_val_hints.csv",
+           # KDD experiments E1 (start-position prior) and E2 (adapted attacker): the pre-registrations, the direction
+           # table read by cantraj.baselines.adapted and two count tables quoted by the pre-registrations (aggregates only)
+           "reports/kdd/prereg_E1_start_prior.md", "reports/kdd/prereg_E2_defense.md", "reports/kdd/steer_sign_table.csv",
+           "reports/kdd/tables/val_tune_counts.csv", "reports/kdd/tables/start_prior_ref_gaps.csv",
            # EAB supplementary material (built by scripts/build_supplementary.py; placed under supplementary/ in the release)
            "paper_icde/supplementary/supp.pdf", "paper_icde/supplementary/supp.tex", "paper_icde/supplementary/tables"]
 EXCLUDE_DIRS = {"__pycache__", ".pytest_cache", "_private", ".git"}

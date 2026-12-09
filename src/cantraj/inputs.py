@@ -24,6 +24,8 @@ class EpisodeInit:
     t_end: Optional[float] = None   # offline protocols only; None online (no sequence length leak)
     dx_m: float = 0.0               # start position given to the baseline, in the episode frame (non-zero only in the
     dy_m: float = 0.0               # start-shift ablation; the reference frame itself is never moved)
+    prior_radius_m: Optional[float] = None   # start-position prior (startprior.py): p0 is then the centre of a disc of this
+                                             # radius that contains the start, and theta0 is None; None = p0 is the exact start
 
     @property
     def p0_xy(self):

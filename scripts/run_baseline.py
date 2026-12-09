@@ -14,6 +14,17 @@ The reference loader is disabled while baselines run (io.load_gps raises). Predi
 (`<baseline>__<group>.part<k>.parquet`); --resume skips episodes already present in any part. Map protocols build one
 graph per (drive, window class) around the drive's anchors and view it from each episode frame; episodes whose start
 has no tiles are recorded in preds/<run>/map_missing.csv and skipped (not failures).
+--start-prior radius_m=R (KDD experiment E1, map particle filter and map beam only; needs --stem-suffix): the method is
+given a disc of radius R that contains the start instead of the start itself, and no start heading
+(src/cantraj/startprior.py). Its road graph is built per window from the tiles around the disc centre, in the frame
+centred on the disc centre (the per-drive graph is not used: its frame origin is the mean of the true window starts);
+predictions are converted back to the episode frame before they are written.
+Per-window particle counts go to `<stem>.part<k>.startprior.csv`; windows whose centre disc needs a tile that the map does
+not have run with the present tiles and are listed in preds/<run>/start_prior_absent_tiles.csv.
+--release-only (KDD experiment E2; needs --stem-suffix): the method is handed a release, i.e. the event times, speed and
+steering-wheel angle only (cantraj.perturb.RELEASED_SIGNALS), degraded by --perturb when given. Every other column of the
+signal group is dropped (group G3 also carries the steering-wheel rate, which the probe does not degrade). The adapted
+attackers adp_beam_* (src/cantraj/baselines/adapted.py) read such a release.
 """
 import argparse
 import glob
@@ -30,7 +41,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
-from cantraj import io, paths, predfile, registry, replay  # noqa: E402
+from cantraj import io, paths, predfile, registry, replay, startprior  # noqa: E402
 from cantraj.episodes import DriveData, truncate  # noqa: E402
 from cantraj.inputs import StaticParams  # noqa: E402
 from cantraj.baselines.dead_reckoning import DeadReckoning  # noqa: E402
@@ -40,6 +51,7 @@ from cantraj.baselines.retrieval import RouteRetrieval  # noqa: E402
 from cantraj.baselines.map_pf import MapParticleFilter  # noqa: E402
 from cantraj.baselines.learned import LearnedDR, SigDR  # noqa: E402
 from cantraj.baselines.map_beam import MapBeamSearch  # noqa: E402
+from cantraj.baselines.adapted import adapted_variants  # noqa: E402
 from cantraj.baselines.macrotracking import MacroTracking  # noqa: E402
 from cantraj.baselines.elastic_pathing import ElasticPathing  # noqa: E402
 from cantraj.baselines.can_trace import CANTrace  # noqa: E402
@@ -71,9 +83,11 @@ BASELINES = {
     "prior": lambda: StartPrior(),
     "retrieval": lambda: RouteRetrieval(),
     "map_pf_none": lambda: MapParticleFilter("none"),
+    "map_pf_none_lineage": lambda: MapParticleFilter("none", readout="lineage"),    # speed-only filter, lineage read-out (KDD E1 control)
     "map_pf_steer": lambda: MapParticleFilter("steer"),
     "map_pf_steer_s1": lambda: MapParticleFilter("steer", seed=1),          # second random seed (seed variability, A3 check)
     "map_pf_steer_lineage": lambda: MapParticleFilter("steer", readout="lineage"),   # same filter, output = best surviving lineage (offline read-out)
+    "map_pf_steer_lineage_s1": lambda: MapParticleFilter("steer", seed=1, readout="lineage"),   # second random seed of the lineage read-out (KDD E1 noise floor)
     "map_pf_steer_offfixed": lambda: MapParticleFilter("steer", offset_mode="fixed"),
     "map_pf_steer_calib": lambda: MapParticleFilter("steer", offset_mode="fixed", use_eff_ratio=True),
     "map_pf_can_yaw": lambda: MapParticleFilter("can_yaw"),
@@ -105,6 +119,7 @@ BASELINES = {
     "macrotracking_calib": lambda: MacroTracking(calib=True),              # + train-fold steering calibration
     "macrotracking_wrapfix": lambda: MacroTracking(as_released=False),     # wrapped angle comparisons (sensitivity)
 }
+BASELINES.update(adapted_variants())    # KDD E2: adapted offline attackers (adp_beam_*: release inference, reconstruction, re-tuned beam; src/cantraj/baselines/adapted.py)
 CKPT = None
 PERTURB, PERTURB_SPEC = {}, ""
 
@@ -203,10 +218,23 @@ def _deny(*a, **k):
     raise PermissionError("reference positions are not available while baselines run")
 
 
+def _prior_map(ep, spec, prior_r, tiles_dir):
+    """Start prior: the map a method receives for window `ep`. Only the prior centre and the window duration are taken
+    from the episode; the graph, its frame and the visible tiles come from startprior.centre_view, whose arguments are
+    the centre and the map radius (unchanged rule r(D), capped at MAP_CAP_M).
+    Returns (c_lat, c_lon, view or None, prior_frame, n_absent_tiles)."""
+    c_lat, c_lon = startprior.centre(ep, prior_r)
+    view, prior_frame, n_absent = startprior.centre_view(tiles_dir, c_lat, c_lon, min(registry.map_radius_m(spec, ep.t_end - ep.t0), MAP_CAP_M))
+    return c_lat, c_lon, view, prior_frame, n_absent
+
+
 def _drive_job(job):
     """Run every requested (protocol, baseline) on the episodes of one drive after loading it once.
     Returns ({(proto, baseline): frames}, skipped, {(proto, baseline): missing_eids}, secs)."""
-    (driver, drive, eids_by_proto, wins, model_canon, protos, baselines, group, layer, time_comp, tiles_dir, ckpt, perturb_spec, warmup_s, visibility, set_spec, prefix_s) = job
+    (driver, drive, eids_by_proto, wins, model_canon, protos, baselines, group, layer, time_comp, tiles_dir, ckpt, perturb_spec, warmup_s, visibility, set_spec, prefix_s, start_prior, release_only) = job
+    prior_r = float(start_prior["radius_m"]) if start_prior else 0.0      # start-position prior (KDD E1); 0 = exact start, nothing below changes
+    prior_rows = []
+    prior_maps = {}                                                        # start prior: the map of the window being decoded (one entry)
     global CKPT, PERTURB, PERTURB_SPEC, INIT_PERTURB, INIT_SPEC
     CKPT = ckpt
     PERTURB_SPEC = (perturb_spec or "").split("||")[0]     # passed through the job tuple: module globals are not shared with the workers
@@ -245,7 +273,28 @@ def _drive_job(job):
                         skipped.append((eid, "episode not rebuilt", proto, baseline))
                         continue
                     graph = None
-                    if spec["map"] == "osm":
+                    if prior_r:
+                        # start prior (map protocols only, checked in main). Which windows run is decided by the unchanged
+                        # v1.1 tile rule on the true start, as for the exact-start rows; that rule is not an input of the
+                        # method. The map the method receives is built from the prior centre alone (_prior_map): one graph
+                        # per window in the centre frame, the centre's tiles visible. A tile the map does not have around
+                        # the centre is counted and the window still runs with the present tiles.
+                        r_map = min(registry.map_radius_m(spec, ep.t_end - ep.t0), MAP_CAP_M)
+                        need_t = tiles_in_radius(ep.init_full["p0_lat"], ep.init_full["p0_lon"], r_map)
+                        if not all(os.path.exists(os.path.join(tiles_dir, f"t{i}_{j}", "ways.parquet")) for i, j in need_t):
+                            missing.setdefault(key, []).append(eid)
+                            continue
+                        if (eid, r_map) not in prior_maps:
+                            prior_maps.clear()
+                            inp = b = None              # drop the last references to the previous window's graph before the next one is built
+                            t_g = time.time()
+                            prior_maps[(eid, r_map)] = _prior_map(ep, spec, prior_r, tiles_dir)
+                            timing.append(("_graph", ep.win, eid, time.time() - t_g, 1))
+                        c_lat, c_lon, graph, prior_frame, n_absent = prior_maps[(eid, r_map)]
+                        if graph is None:               # no tile at all around the centre: a failure, it stays in the denominator
+                            skipped.append((eid, f"{baseline}: no map tile around the prior centre", proto, baseline))
+                            continue
+                    elif spec["map"] == "osm":
                         win = ep.win
                         if win not in graphs:
                             # one graph per drive and window class = the union of the episodes' own discs (radius rule
@@ -272,25 +321,36 @@ def _drive_job(job):
                     t_e = None
                     try:
                         inp = dd.inputs(ep, group, proto, static, map_graph=graph, warmup_s=warmup_s)
-                        if PERTURB:                     # research ablation: degrade the inputs the baseline sees (never the reference)
+                        if PERTURB and not release_only:    # research ablation: degrade the inputs the baseline sees (never the reference)
                             inp.events = perturb_stream(inp.events, PERTURB, episode_rng(eid, PERTURB_SPEC), drive_key=f"{driver}/{drive}")
+                        elif release_only:              # KDD E2: the method is handed a release, i.e. event times, speed and steering angle only
+                            inp.events = perturb_stream(inp.events, PERTURB, episode_rng(eid, PERTURB_SPEC), drive_key=f"{driver}/{drive}", release_only=True)
                         if INIT_PERTURB:                # research ablation: wrong start position / heading given to the baseline
                             inp.init = perturb_init(inp.init, INIT_PERTURB, episode_rng(eid, "init|" + INIT_SPEC))
+                        if prior_r:                     # the method receives the disc (centre, radius) and no heading, never p0
+                            inp.init = startprior.prior_init(inp.init, c_lat, c_lon, prior_r)
                         b = BASELINES[baseline]()
                         for k_, v_ in (set_spec or {}).items():        # validation-only parameter grids (--set)
                             if not hasattr(b, k_):
                                 raise AttributeError(f"{baseline} has no parameter {k_}")
                             setattr(b, k_, v_)
                         t_e = time.time()
-                        frames.setdefault(key, []).append(replay.run_episode(b, inp, ep, spec))
-                        timing.append((proto, baseline, eid, time.time() - t_e, 1))
+                        df_e = replay.run_episode(b, inp, ep, spec)
+                        secs_e = time.time() - t_e
+                        if prior_r:                     # back to the episode frame: prediction files and the scorer are unchanged
+                            df_e = startprior.to_episode_frame(df_e, prior_frame, ep.frame)
+                            di = getattr(b, "disc_info", None) or {}
+                            prior_rows.append((proto, baseline, eid, prior_r, di.get("n"), di.get("n_uncapped"), di.get("capped"), di.get("road_m"),
+                                               di.get("n_final", len(b.w) if hasattr(b, "w") else None), n_absent, secs_e))
+                        frames.setdefault(key, []).append(df_e)
+                        timing.append((proto, baseline, eid, secs_e, 1))
                     except Exception as e:  # noqa: BLE001
                         if t_e is not None:     # the method ran and failed: its time is part of the cost too
                             timing.append((proto, baseline, eid, time.time() - t_e, 0))
                         skipped.append((eid, f"{baseline}: {type(e).__name__}: {str(e)[:60]}", proto, baseline))
     finally:
         io.load_gps = real_load
-    return frames, skipped, missing, time.time() - t0, timing
+    return frames, skipped, missing, time.time() - t0, timing, prior_rows
 
 
 def main():
@@ -324,7 +384,30 @@ def main():
     ap.add_argument("--set", default=None, help="override baseline attributes, e.g. f=0.15,v_zero=0.5 (parameter selection on validation folds only; use with --stem-suffix)")
     ap.add_argument("--episodes-file", default=None, help="CSV with an episode_id column: run only these episodes (same-cohort study)")
     ap.add_argument("--prefix-s", type=float, default=None, help="same-cohort horizon study: cut every episode to its first N seconds (same ids; use a separate --run)")
+    ap.add_argument("--start-prior", default=None, help="KDD E1: radius_m=R, the map filter / beam get a disc of radius R that contains the start (centre drawn once per drive) and no start heading; needs --stem-suffix, use a separate --run")
+    ap.add_argument("--release-only", action="store_true", help="KDD E2: hand the method a release, i.e. the event times, speed and steering angle only (cantraj.perturb.RELEASED_SIGNALS), degraded by --perturb when given; every other column of the signal group is dropped. Map filter / beam and adp_beam_* only; needs --stem-suffix, use a separate --run")
     args = ap.parse_args()
+    if args.release_only:               # checked before anything is read or written
+        bad = [b for b in (args.baselines or [args.baseline]) if not str(b).startswith(("map_pf_", "map_beam_", "adp_beam_"))]
+        if bad:
+            raise SystemExit(f"--release-only is for the map filter, the map beam and the adapted beam (speed and steering angle only), not {bad}")
+        if args.group not in ("G1", "G3"):
+            raise SystemExit("--release-only needs signal group G1 (speed) or G3 (speed and steering)")
+        if not args.stem_suffix:
+            raise SystemExit("--release-only needs --stem-suffix (for example _clean or _sq10): release rows must not be written under the stem of the published rows")
+    if args.set and any(str(b).startswith("adp_beam_") for b in (args.baselines or [args.baseline])):
+        raise SystemExit("--set cannot be used with adp_beam_* (their parameters are part of the variant name)")
+    start_prior = startprior.parse_spec(args.start_prior) if args.start_prior else None
+    if start_prior:                     # checked before anything is read or written
+        if not all(registry.protocol_spec(p)["map"] == "osm" for p in args.protocols):
+            raise SystemExit("--start-prior needs map protocols")
+        if args.init_perturb or args.no_visibility:
+            raise SystemExit("--start-prior cannot be combined with --init-perturb or --no-visibility")
+        bad = [b for b in (args.baselines or [args.baseline]) if not str(b).startswith(("map_pf_", "map_beam_"))]
+        if bad:
+            raise SystemExit(f"--start-prior is implemented by the map particle filter and the map beam only, not {bad}")
+        if not args.stem_suffix:        # without a suffix the disc rows would share (resume: skip; otherwise: overwrite) the exact-start stem
+            raise SystemExit("--start-prior needs --stem-suffix (for example _r1000): the disc rows must not be written under the stem of the exact-start rows")
     is_map = any(registry.protocol_spec(p)["map"] == "osm" for p in args.protocols)
     if args.version == "v1.1" and is_map and ("tiles_v2" not in args.tiles_dir or not args.map_episodes):
         raise SystemExit("v1.1 map runs need --tiles-dir .../maps/tiles_v2 and --map-episodes manifests/episode_map_v11.parquet")
@@ -337,6 +420,13 @@ def main():
     if set_spec and args.folds and any(f in ("test", "few_shot_heldout") for f in args.folds) and not args.stem_suffix == "":
         print(f"note: --set {set_spec} on a test fold (only for the selected configuration)", flush=True)
     vfields["set"] = set_spec or None
+    if start_prior:
+        vfields["start_prior"] = dict(start_prior, seed_tag=startprior.SEED_TAG, margin_m=startprior.MARGIN_M, graph="centre tiles, centre frame")
+    if args.release_only:
+        vfields["release_only"] = True
+    if any(str(b).startswith("adp_beam_") for b in (args.baselines or [args.baseline])):      # the direction table is data read by adapted.py, not covered by code_sha
+        from cantraj.baselines import adapted as _adapted
+        vfields["sign_table_sha"] = sha_files([_adapted.SIGN_TABLE_FILE]) if os.path.exists(_adapted.SIGN_TABLE_FILE) else None
     global CKPT
     CKPT = args.ckpt
     baselines = args.baselines or [args.baseline]
@@ -394,7 +484,7 @@ def main():
                      list(args.protocols), list(baselines), args.group, args.layer, args.time_comp, args.tiles_dir, args.ckpt,
                      f"{args.perturb or ''}||{args.init_perturb}" if args.init_perturb else args.perturb,
                      (float("inf") if str(args.warmup_s).lower() in ("inf", "all") else float(args.warmup_s)) if args.warmup_s else 0.0,
-                     not args.no_visibility, set_spec, args.prefix_s))
+                     not args.no_visibility, set_spec, args.prefix_s, start_prior, bool(args.release_only)))
     print(f"{len(jobs)} drives, baselines {baselines}, protocols {args.protocols}, workers {args.workers}", flush=True)
     if start_missing:
         sm_path = os.path.join(paths.PREDS, args.run, "map_start_missing.csv")
@@ -450,6 +540,20 @@ def main():
                         if args.resume and os.path.exists(sk_path):
                             sk_df = pd.concat([pd.read_csv(sk_path), sk_df]).drop_duplicates("episode_id", keep="last")
                         sk_df.to_csv(sk_path, index=False)
+                if final and start_prior:      # start prior: per-window particle count, cap flag, road length in the disc, absent tiles
+                    pr = pd.DataFrame([r_[2:] for r_ in prior_rows if r_[0] == proto and r_[1] == b],
+                                      columns=["episode_id", "radius_m", "n_init", "n_uncapped", "capped", "road_m", "n_final", "n_absent_tiles", "secs"])
+                    pr_path = os.path.join(out_dir, f"{stems[b]}.part{k}.startprior.csv")
+                    if args.resume and os.path.exists(pr_path):
+                        pr = pd.concat([pd.read_csv(pr_path), pr]).drop_duplicates("episode_id", keep="last")
+                    pr.to_csv(pr_path, index=False)
+                    ab = pr[pr.n_absent_tiles > 0]
+                    if len(ab):
+                        ab_path = os.path.join(paths.PREDS, args.run, "start_prior_absent_tiles.csv")
+                        ab = pd.DataFrame(dict(episode_id=ab.episode_id, protocol=proto, method=stems[b], n_absent_tiles=ab.n_absent_tiles))
+                        if os.path.exists(ab_path):
+                            ab = pd.concat([pd.read_csv(ab_path), ab]).drop_duplicates(["episode_id", "protocol", "method"], keep="last")
+                        ab.to_csv(ab_path, index=False)
                 if final and mi:
                     mm_path = os.path.join(paths.PREDS, args.run, "map_missing.csv")
                     mm = pd.DataFrame(dict(episode_id=mi, protocol=proto, method=stems[b]))
@@ -460,9 +564,11 @@ def main():
             print(f"  partial parts written after {n_done}/{len(jobs)} drives, {time.time() - t_run:.0f}s", flush=True)
 
     timings = []
+    prior_rows = []
 
-    def collect(fr, sk, mi, sc, tm=()):
+    def collect(fr, sk, mi, sc, tm=(), pr=()):
         timings.extend(tm)
+        prior_rows.extend(pr)
         nonlocal n_done
         for key, lst in fr.items():
             frames.setdefault(key, []).extend(lst)

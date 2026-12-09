@@ -24,6 +24,12 @@ ROAD_VMAX = {"motorway": 40, "motorway_link": 30, "trunk": 35, "trunk_link": 25,
              "residential": 18, "living_street": 10, "road": 20}
 
 
+DISC_N_MIN = 2000          # start-prior mode: particle floor (the particle count of the exact-start filter)
+SHRINK_CAP = 10            # shrink option: particles kept per occupied road bin at a resampling step
+SHRINK_BIN_M = 10.0        # shrink option: road bin length (metres along the edge)
+HIST_BUDGET_B = 400e6      # start-prior lineage read-out: prune dead lineages when the stored history exceeds this
+
+
 def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
@@ -31,13 +37,20 @@ def wrap(a):
 class MapParticleFilter(OnlineBaseline, OfflineBaseline):
     def __init__(self, source="steer", n_particles=2000, sigma_speed=0.03, sigma_turn_deg=20.0, sigma_heading_deg=15.0,
                  sigma_theta_rate=0.01, uturn_weight=0.05, start_radius_m=50.0, seed=0, offset_mode="none", use_eff_ratio=False,
-                 omega_source=None, tick_hz=10.0, readout="mean"):
+                 omega_source=None, tick_hz=10.0, readout="mean", ppm=None, n_max=400000, vec=0, shrink=0):
         """tick_hz: the filter advances on a causal 1/tick_hz grid (zero-order hold of the latest event at or before each
         tick; an event older than 0.3 s at the tick is a gap -> omega = 0). None = advance on every event (10x slower at 100 Hz).
         readout: "mean" (online: weighted mean on the most probable edge at each query) or "lineage" (offline decode-output
         control: the same filter run causally, then the ancestry of the heaviest final particle is traced back and its
-        edge / offset at every query time is the output; whole-path, like the beam)."""
+        edge / offset at every query time is the output; whole-path, like the beam).
+        Start-position prior (KDD E1; used only when init.prior_radius_m is set, see startprior.py): ppm = particles per
+        metre of directed road inside the start disc (None: n_particles), n_max = cap on the particle count. vec=1 advances
+        all particles with one vectorised successor draw per node crossing: the successor proposal of the per-edge loop,
+        another random stream, and without that loop's second processing of a particle that hops onto a later edge of the
+        same round (so the two advances do not have the same distribution, see `_advance_vec`); shrink=1 thins crowded
+        road bins at every resampling step (see `_resample_shrink`). The defaults leave the filter as it was."""
         self.readout = readout
+        self.ppm, self.n_max, self.vec, self.shrink = ppm, n_max, vec, shrink
         self.source, self.N = source, n_particles
         self.tick_dt = (1.0 / float(tick_hz)) if tick_hz else None
         self.use_eff_ratio = use_eff_ratio
@@ -74,6 +87,8 @@ class MapParticleFilter(OnlineBaseline, OfflineBaseline):
         raise ValueError(self.source)
 
     def reset(self, init, static, map_graph=None):
+        if init.prior_radius_m:                   # start-position prior: particles on every road of the disc
+            return self._reset_disc(init, static, map_graph)
         self._pending = None
         self.gyro_bias = make_gyro_bias(self.source)
         if map_graph is None:
@@ -119,6 +134,8 @@ class MapParticleFilter(OnlineBaseline, OfflineBaseline):
             self.omega_source.ingest(te, dict(zip(self.needs, vals)))
 
     def _advance(self, dt):
+        if self.vec:
+            return self._advance_vec(dt)
         g = self.g
         n = len(self.e)
         ds = self.v * self.v_scale * dt * (1.0 + self.rng.normal(0, self.sigma_speed, n))
@@ -258,6 +275,8 @@ class MapParticleFilter(OnlineBaseline, OfflineBaseline):
             self.w /= s
         ess = 1.0 / np.sum(self.w ** 2)
         if ess < 0.5 * len(self.w):
+            if self.shrink:
+                return self._resample_shrink()
             idx = self._systematic(self.w)
             self.e, self.off, self.th, self.U = self.e[idx], self.off[idx], self.th[idx], self.U[idx]
             self.w = np.full(len(idx), 1.0 / len(idx))
@@ -272,6 +291,8 @@ class MapParticleFilter(OnlineBaseline, OfflineBaseline):
         """Lineage read-out (offline): run the filter causally over the episode, keep every query step's particle edges,
         offsets and resampling parents, then trace the heaviest final particle back."""
         from .. import replay
+        if inputs.init.prior_radius_m:
+            return self._reconstruct_disc(inputs, t_query)
         self.reset(inputs.init, inputs.static, inputs.map_graph)
         ev = inputs.events
         hist_e, hist_o, hist_p = [], [], []
@@ -310,3 +331,185 @@ class MapParticleFilter(OnlineBaseline, OfflineBaseline):
         ww = self.w[on] / self.w[on].sum()
         xy = (pts * ww[:, None]).sum(axis=0)
         return Prediction(xy, float(g.bearing[e_map]))
+
+    # ---- start-position prior (KDD experiment E1, startprior.py). Nothing below runs unless init.prior_radius_m is
+    # ---- set (disc initialisation, disc lineage read-out) or vec / shrink are switched on.
+
+    def _reset_disc(self, init, static, map_graph):
+        """Start known only up to a disc: particles on every directed road edge within the disc around the frame origin
+        (the prior centre), N = clip(ceil(road metres * ppm), DISC_N_MIN, n_max), heading = edge bearing plus the 3 degree
+        jitter of the exact-start filter, uniform weights. The start heading is never used."""
+        from ..startprior import disc_states
+        self._pending = None
+        self.gyro_bias = make_gyro_bias(self.source)
+        if map_graph is None:
+            raise ValueError("map_pf needs a map graph")
+        self.g, self.static = map_graph, static
+        g = self.g
+        e, off, info = disc_states(g, init.prior_radius_m, (1.0 / self.ppm) if self.ppm else None, self.rng,
+                                   n_min=DISC_N_MIN, n_max=self.n_max, n=self.N)
+        self.disc_info = info
+        self.blind = True
+        self.e = np.asarray(e, dtype=np.int64)
+        self.off = np.asarray(off, dtype=float)
+        self.th = g.bearing[self.e] + self.rng.normal(0, math.radians(3.0), len(self.e))
+        self.w = np.full(len(self.e), 1.0 / len(self.e))
+        self.t_last, self.v, self.om = init.t0, 0.0, 0.0
+        self.v_scale = 1.0
+        self.n_gap = 0
+        self._unfed = deque()
+        self.U = np.zeros(len(self.e))
+        self.mag = 0.0
+        if self.omega_source is not None:
+            self.omega_source.reset(init, static)
+
+    def _advance_vec(self, dt):
+        """Vectorised `_advance`: the same motion noise and, for every particle that ran past the end of its edge, a
+        successor drawn from the successor proposal of the per-edge loop (uniform over the non-U-turn successors for the
+        speed-only filter, otherwise the turn likelihood times the U-turn weight), from the padded successor table of the
+        graph view (turn restrictions and visibility applied). One draw covers all particles of a round, so the random
+        stream differs from `_advance`. The turn-budget source is not supported.
+
+        The two advances do NOT have the same distribution. The per-edge loop of `_advance` selects the particles of an
+        edge against the live edge array: a particle that has just hopped onto an edge with a higher id that is handled
+        later in the same round is processed again, hops a second time with a negative offset and has then chosen its
+        next successor one edge early (with the heading it has now). Here a particle crosses a node only while its
+        offset is past the end of its edge, so no offset becomes negative. This equals the per-edge loop with the
+        selection taken from a snapshot of the edge array at the start of the round (tests/test_start_prior.py)."""
+        if self.unc:
+            raise NotImplementedError("vec=1 does not support the turn-budget source (signal-combination study); use vec=0")
+        g = self.g
+        tab = getattr(self, "_succ_tab", None)
+        if tab is None or tab[0] is not g:
+            from ..startprior import successor_table
+            tab = self._succ_tab = (g,) + successor_table(g)
+        _, pad, nsucc, uturn = tab
+        length, bearing = g.length, g.bearing
+        n = len(self.e)
+        ds = self.v * self.v_scale * dt * (1.0 + self.rng.normal(0, self.sigma_speed, n))
+        self.th = self.th + self.om * dt + self.rng.normal(0, self.sigma_theta_rate * math.sqrt(max(dt, 1e-3)), n)
+        self.off = self.off + np.maximum(ds, 0.0)
+        for _round in range(20):
+            over = np.flatnonzero(self.off > length[self.e])
+            if len(over) == 0:
+                break
+            e_cur = self.e[over]
+            ns = nsucc[e_cur]
+            dead = ns == 0
+            if dead.any():                                # dead end: stay at the end of the edge, down-weighted
+                i_d = over[dead]
+                self.off[i_d] = length[e_cur[dead]]
+                self.w[i_d] *= 0.1
+                over, e_cur, ns = over[~dead], e_cur[~dead], ns[~dead]
+                if len(over) == 0:
+                    continue
+            S = pad[e_cur]
+            valid = np.arange(S.shape[1])[None, :] < ns[:, None]
+            ut = uturn[e_cur]
+            if self.source == "none":
+                p = (valid & ~ut).astype(float)
+                only_u = p.sum(axis=1) == 0
+                p[only_u] = valid[only_u]
+            else:
+                p = np.exp(-0.5 * (wrap(bearing[np.maximum(S, 0)] - self.th[over, None]) / self.sigma_turn) ** 2)
+                p = np.where(valid, p * np.where(ut, self.uturn_weight, 1.0), 0.0)
+            psum = p.sum(axis=1, keepdims=True)
+            p = np.where(psum > 0, p / np.where(psum > 0, psum, 1.0), valid / ns[:, None])
+            cum = np.cumsum(p, axis=1)
+            u = self.rng.random(len(over))
+            k = np.minimum((u[:, None] > cum).sum(axis=1), ns - 1)
+            self.off[over] = self.off[over] - length[e_cur]
+            self.e[over] = S[np.arange(len(over)), k]
+
+    def _resample_shrink(self):
+        """Resampling step of the shrink option: systematic resampling, then at most SHRINK_CAP particles are kept per
+        occupied (edge, SHRINK_BIN_M) road bin (a random subset) and share the bin's resampled mass equally, so the mass
+        of every bin is unchanged. The particle count never falls below DISC_N_MIN: when thinning would go below it, a
+        plain systematic resample to DISC_N_MIN particles is taken instead (or the full resample if there are fewer).
+
+        Each call is unbiased, but the kept particles carry unequal weights (a crowded bin's particles are heavier), so
+        the test ESS < n / 2 of `_reweight` usually fires again at the next query without new evidence, and the count
+        then falls towards DISC_N_MIN within a few queries of the first thinning. The option is therefore validated at
+        the largest radius as well before it is used (pre-registration, section 8)."""
+        n = len(self.w)
+        idx = self._systematic(self.w)
+        key = self.e[idx] * 100000 + np.floor(self.off[idx] / SHRINK_BIN_M).astype(np.int64)
+        order = np.lexsort((self.rng.random(n), key))            # random order inside each bin
+        ks = key[order]
+        first = np.r_[True, ks[1:] != ks[:-1]]
+        starts = np.flatnonzero(first)
+        counts = np.diff(np.r_[starts, n])
+        rank = np.arange(n) - np.repeat(starts, counts)
+        keep = np.zeros(n, dtype=bool)
+        keep[order] = rank < SHRINK_CAP
+        m = int(keep.sum())
+        if m >= n or n <= DISC_N_MIN:                              # nothing to thin, or already at the floor
+            sel, w = idx, np.full(n, 1.0 / n)
+        elif m < DISC_N_MIN:
+            pos = (self.rng.random() + np.arange(DISC_N_MIN)) / DISC_N_MIN
+            sel = np.searchsorted(np.cumsum(self.w), pos).clip(0, n - 1)
+            w = np.full(DISC_N_MIN, 1.0 / DISC_N_MIN)
+        else:
+            cnt = np.empty(n)
+            cnt[order] = np.repeat(counts, counts)
+            sel = idx[keep]
+            w = cnt[keep] / np.minimum(cnt[keep], SHRINK_CAP)
+            w = w / w.sum()
+        self.e, self.off, self.th, self.U = self.e[sel], self.off[sel], self.th[sel], self.U[sel]
+        self.w = w
+        self._last_parents = sel
+
+    @staticmethod
+    def _prune_history(hist_e, hist_o, hist_p):
+        """Drop every stored particle that has no descendant in the newest step and re-index the parent pointers. The
+        back-trace of any particle of the newest step is unchanged. Returns the bytes still stored."""
+        alive = None                                              # None = every particle of the step
+        total = 0
+        for s in range(len(hist_e) - 1, -1, -1):
+            if alive is not None:
+                hist_e[s], hist_o[s] = hist_e[s][alive], hist_o[s][alive]
+                if hist_p[s] is not None:
+                    hist_p[s] = hist_p[s][alive]
+            if hist_p[s] is not None:
+                alive, inv = np.unique(hist_p[s], return_inverse=True)
+                hist_p[s] = inv.astype(np.int32)
+            total += hist_e[s].nbytes + hist_o[s].nbytes + (hist_p[s].nbytes if hist_p[s] is not None else 0)
+        return total
+
+    def _reconstruct_disc(self, inputs, t_query):
+        """Lineage read-out under the start prior: the same causal filter steps and the same back-trace as `reconstruct`
+        (the state update of predict() without its read-out). The history is stored as int32 / float32 and dead lineages
+        are pruned when it exceeds HIST_BUDGET_B; pruning never changes the output."""
+        from .. import replay
+        self.reset(inputs.init, inputs.static, inputs.map_graph)
+        ev = inputs.events
+        hist_e, hist_o, hist_p = [], [], []
+        stored, next_prune = 0, HIST_BUDGET_B
+        i = 0
+        for t in np.asarray(t_query, dtype=float):
+            j = int(np.searchsorted(ev.t_s, t, side="right"))
+            if j > i:
+                self.observe(replay._slice(ev, i, j))
+                i = j
+            self._last_parents = None
+            dt = float(t - self.t_last)
+            if dt > 0:
+                self._advance(min(dt, 1.0))
+                self.t_last = float(t)
+            self._reweight()
+            hist_e.append(self.e.astype(np.int32))
+            hist_o.append(self.off.astype(np.float32))
+            hist_p.append(None if self._last_parents is None else np.asarray(self._last_parents, dtype=np.int32))
+            stored += hist_e[-1].nbytes + hist_o[-1].nbytes + (hist_p[-1].nbytes if hist_p[-1] is not None else 0)
+            if stored > next_prune:
+                stored = self._prune_history(hist_e, hist_o, hist_p)
+                next_prune = max(HIST_BUDGET_B, 2.0 * stored)
+        self.disc_info["n_final"] = int(len(self.w))
+        k = int(np.argmax(self.w))
+        es, os_ = np.empty(len(hist_e), dtype=np.int64), np.empty(len(hist_e))
+        for q in range(len(hist_e) - 1, -1, -1):
+            es[q], os_[q] = hist_e[q][k], hist_o[q][k]
+            if hist_p[q] is not None:
+                k = int(hist_p[q][k])
+        xy = self.g.points(es, np.minimum(os_, self.g.length[es]))
+        return xy, self.g.bearing[es], None, None

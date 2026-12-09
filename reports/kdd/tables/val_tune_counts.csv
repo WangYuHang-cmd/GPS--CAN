@@ -1,0 +1,2 @@
+seed,fold,win,n_windows,n_drives,n_drivers,n_candidate_windows,candidates_per_drive_median,candidates_per_drive_max,n_first_window_chosen,sha256
+kdd_val_tune_v1,val,w05,610,610,43,2915,3.0,66,282,ff6b51406d37b3e30e6261962d8c05221e683c9d24114b922e7b6db66f6d4c75

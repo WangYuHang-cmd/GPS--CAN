@@ -1,0 +1,7 @@
+win,fold,n,n_drivers,n_gap_above_1p5_s,n_gap_above_5_s,n_gap_above_30_s,n_gap_free
+w05,test,268,42,47,4,0,221
+w05,few_shot_heldout,391,50,65,3,0,326
+w05,both,659,92,112,7,0,547
+w15,test,205,37,44,6,0,161
+w15,few_shot_heldout,221,44,57,9,0,164
+w15,both,426,81,101,15,0,325

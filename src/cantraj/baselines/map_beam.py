@@ -90,24 +90,37 @@ class MapBeamSearch(OfflineBaseline):
         t_query = np.asarray(t_query, dtype=float)
         s_q, psi_q = integrate_can(inputs.events, static, self.source, init.t0, t_query, self.offset_mode, self.use_eff_ratio)
         # ---- initial hypotheses
-        radius = self.start_radius
-        cands = []
-        while not cands and radius <= 400:
-            cands = g.nearest_edges(*init.p0_xy, radius)
-            if init.theta0 is not None and cands:
-                cands = [e for e in cands if abs(wrap(g.bearing[e] - init.theta0)) < math.radians(45)] or cands
-            radius *= 2
-        if not cands:
-            cands = [int(np.argmin(g.length))]
-        E, O, PHI, S, PAR = [], [], [], [], []
-        for e in cands:
-            off, _ = g.project(e, 0.0, 0.0)
-            E.append(e); O.append(off)
-            if init.theta0 is not None:
-                PHI.append(init.theta0); S.append(-0.5 * (wrap(g.bearing[e] - init.theta0) / self.sig_h) ** 2)
-            else:
-                PHI.append(float(g.bearing[e])); S.append(0.0)
-            PAR.append(-1)
+        width = self.B
+        if init.prior_radius_m:
+            # start-position prior (KDD E1, startprior.py): one hypothesis per (edge, merge bin) of every road inside the
+            # disc around the frame origin, heading = edge bearing, equal scores; the beam is as wide as that set
+            from ..startprior import disc_bin_states
+            es0, os0, road_m = disc_bin_states(g, init.prior_radius_m, self.merge_bin)
+            if len(es0) == 0:
+                raise ValueError("no drivable road inside the start disc")
+            E, O = [int(e) for e in es0], [float(o) for o in os0]
+            PHI, S, PAR = [float(g.bearing[e]) for e in E], [0.0] * len(E), [-1] * len(E)
+            width = max(self.B, len(E))
+            self.disc_info = dict(road_m=road_m, n=len(E), n_uncapped=len(E), capped=False, spacing_m=self.merge_bin, n_final=width)
+        else:
+            radius = self.start_radius
+            cands = []
+            while not cands and radius <= 400:
+                cands = g.nearest_edges(*init.p0_xy, radius)
+                if init.theta0 is not None and cands:
+                    cands = [e for e in cands if abs(wrap(g.bearing[e] - init.theta0)) < math.radians(45)] or cands
+                radius *= 2
+            if not cands:
+                cands = [int(np.argmin(g.length))]
+            E, O, PHI, S, PAR = [], [], [], [], []
+            for e in cands:
+                off, _ = g.project(e, 0.0, 0.0)
+                E.append(e); O.append(off)
+                if init.theta0 is not None:
+                    PHI.append(init.theta0); S.append(-0.5 * (wrap(g.bearing[e] - init.theta0) / self.sig_h) ** 2)
+                else:
+                    PHI.append(float(g.bearing[e])); S.append(0.0)
+                PAR.append(-1)
         hist_e, hist_o, hist_par = [np.array(E, dtype=np.int64)], [np.array(O, dtype=float)], [np.array(PAR, dtype=np.int64)]
         E, O, PHI, S = np.array(E, dtype=np.int64), np.array(O, dtype=float), np.array(PHI, dtype=float), np.array(S, dtype=float)
         s_prev, psi_prev = 0.0, 0.0
@@ -188,7 +201,7 @@ class MapBeamSearch(OfflineBaseline):
                     continue
                 seen[kk] = True
                 sel.append(idx)
-                if len(sel) >= self.B:
+                if len(sel) >= width:
                     break
             sel = np.array(sel, dtype=np.int64)
             E, O, PHI, S, PAR = E[sel], O[sel], PHI[sel], S[sel], PAR[sel]
